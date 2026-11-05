@@ -1,0 +1,28 @@
+# dsh-super-relay bundle patch.
+#
+# 一次 insert 两行，顺序即挂载顺序：
+#   1. super-relay-guard  —— 本包，在 globalThis.fetch 上装指纹中性化
+#   2. llm-workbuddy      —— 复用 WorkBuddy 桌面版登录态，注册两个 provider
+#
+# 第 2 行的 name 是 dsh-workbuddy-connect 而不是本包名，这是刻意的：
+# dsh-client-modules 要求 loader row 的 specifier 等于 package.json 的 name
+# （lib/index.js:772-780），connect 的 129KB Web 客户端 bundle 只认这一个
+# 名字。本包不做 fork、不改名，只负责把它挂进来 —— 用户侧只认识一个包名。
+#
+# 因此安装脚本会把 dsh-workbuddy-connect 与 dsh-wb400-guard 从
+# dsh.profile.bundles 里摘掉（它们的 patch 各自 insert 同一批 id，留着会撞
+# 或叠两层 guard）。本包作为它们唯一的挂载者。
+- insert:
+    - id: super-relay-guard
+      name: dsh-super-relay
+      config:
+        enabled: true
+        gatewayHosts:
+          - copilot.tencent.com
+          - .workbuddy.ai
+        mode: anchor
+        dryRun: false
+        logPath: ''
+        verbose: false
+    - id: llm-workbuddy
+      name: dsh-workbuddy-connect

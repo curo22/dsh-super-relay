@@ -1,0 +1,51 @@
+{
+  "name": "dsh-super-relay",
+  "version": "1.0.0",
+  "description": "Super Relay — one plugin that makes WorkBuddy usable in DSH out of the box: reuses the desktop app's sign-in, registers the workbuddy / workbuddy-ai providers, and neutralizes the gateway channel-check fingerprints (400 / code 11128) for both the CN and the international gateway.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./guard": "./lib/guard.js",
+    "./doctor": "./lib/doctor.js",
+    "./paths": "./lib/paths.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "dsh-super-relay": "bin/relay.mjs"
+  },
+  "files": [
+    "lib",
+    "bin",
+    "test",
+    "scripts",
+    "cordis.patch.yml",
+    "install.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "workbuddy",
+    "llm-provider",
+    "relay"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test \"test/**/*.test.mjs\"",
+    "test:guard": "node --test test/guard.test.mjs",
+    "install:self": "node install.mjs",
+    "selftest": "node bin/relay.mjs selftest",
+    "doctor": "node bin/relay.mjs doctor"
+  }
+}
