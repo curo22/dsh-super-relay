@@ -26,7 +26,9 @@ import {
   neutralizeFingerprints,
   neutralizeIdentity,
   rewriteJsonBody,
+  rewriteSurrogatePattern,
   safeUrl,
+  sanitizeTools,
 } from '../lib/guard.js';
 
 /** 内核实际注入的身份句：DeepSeek 与 Harness 之间有 U+200B。 */
@@ -38,6 +40,27 @@ function body(messages) {
 
 function message(role, content) {
   return { role, content };
+}
+
+/** OpenAI chat 形状的一条工具声明；不传 parameters 时用最小空对象 schema。 */
+function chatTool(name, parameters) {
+  return {
+    type: 'function',
+    function: {
+      name,
+      description: 'd',
+      parameters: parameters ?? { type: 'object', properties: {} },
+    },
+  };
+}
+
+/** 取回 body 里每条工具的名字，两种形状都认。 */
+function namesOf(body) {
+  return (body.tools ?? []).map((t) => t.function?.name ?? t.name);
+}
+
+function emptyReport() {
+  return { renamed: [], dropped: [], patterns: [] };
 }
 
 /**
@@ -311,6 +334,223 @@ export const CASES = [
     run() {
       if (!DEFAULT_GUARDED_HOSTS.includes('copilot.tencent.com')) return '默认清单缺 CN 网关';
       if (!DEFAULT_GUARDED_HOSTS.some((h) => h.startsWith('.'))) return '默认清单没有后缀项';
+    },
+  },
+  /* ---------------------------------------------------- tools 净化（11152） */
+  {
+    name: 'tools 完全重名：保留第一份，丢掉后面的',
+    run() {
+      const body = { tools: [chatTool('read'), chatTool('write'), chatTool('read')] };
+      const report = emptyReport();
+      if (!sanitizeTools(body, report)) return '重名没触发改写';
+      const names = namesOf(body);
+      if (names.length !== 2) return `期望 2 条，得到 ${names.length}`;
+      if (names.join(',') !== 'read,write') return `保留顺序错了：${names.join(',')}`;
+      if (report.dropped.length !== 1 || report.dropped[0].name !== 'read') {
+        return `丢弃明细不对：${JSON.stringify(report.dropped)}`;
+      }
+    },
+  },
+  {
+    name: 'tools 非法字符被净化，mcp__server__tool 原样保留',
+    run() {
+      const body = { tools: [chatTool('a.b:c/d#e'), chatTool('中文工具名'), chatTool('mcp__obscura__browser_back')] };
+      sanitizeTools(body);
+      const names = namesOf(body);
+      if (names.some((n) => !/^[A-Za-z0-9_-]{1,128}$/.test(n))) return `仍有非法名：${JSON.stringify(names)}`;
+      if (!names.includes('mcp__obscura__browser_back')) return '双下划线 MCP 名被误改';
+    },
+  },
+  {
+    name: 'tools 名字超过 128 被截到上限（129 → 网关 11133）',
+    run() {
+      const body = { tools: [chatTool('x'.repeat(200)), chatTool('a'.repeat(128))] };
+      sanitizeTools(body);
+      const names = namesOf(body);
+      if (names[0].length !== 128) return `超长名截到 ${names[0].length}`;
+      if (names[1].length !== 128 || names[1] !== 'a'.repeat(128)) return '正好 128 的合法名被动了';
+    },
+  },
+  {
+    name: '净化幂等：第二次跑是空操作',
+    run() {
+      const body = { tools: [chatTool('read'), chatTool('read'), chatTool('a.b'), chatTool('中文')] };
+      const first = emptyReport();
+      sanitizeTools(body, first);
+      const snapshot = JSON.stringify(body);
+      const second = emptyReport();
+      if (sanitizeTools(body, second)) return '第二次仍报告改动';
+      if (JSON.stringify(body) !== snapshot) return '第二次改了 body';
+    },
+  },
+  {
+    name: 'flat / claude 形状（顶层 name）同样被净化',
+    run() {
+      const body = { tools: [{ name: 'flat.tool', description: 'd', parameters: {} }, { name: 'flat_tool', description: 'd', parameters: {} }] };
+      sanitizeTools(body);
+      const names = namesOf(body);
+      if (names[0] !== 'flat_tool') return `flat 形状没净化：${names.join(',')}`;
+      if (new Set(names).size !== names.length) return `净化后仍重名：${names.join(',')}`;
+    },
+  },
+  {
+    name: 'rewriteJsonBody 会把 tools 净化一起带上（11152 走同一条出口）',
+    run() {
+      const raw = JSON.stringify({
+        model: 'x',
+        stream: true,
+        messages: [{ role: 'user', content: 'ping' }],
+        tools: [chatTool('read'), chatTool('read')],
+      });
+      const outcome = rewriteJsonBody(raw, 'anchor');
+      if (!outcome.changed) return '重名 body 未被改写';
+      const names = namesOf(JSON.parse(outcome.body));
+      if (names.length !== 1) return `期望剩 1 条，得到 ${names.length}`;
+      if (!outcome.report || outcome.report.dropped.length !== 1) return 'report 没带丢弃明细';
+    },
+  },
+  {
+    name: '干净 body 不被 tools 净化误伤（返回入参原引用）',
+    run() {
+      const raw = JSON.stringify({
+        model: 'x',
+        stream: true,
+        messages: [{ role: 'user', content: 'ping' }],
+        tools: [chatTool('read'), chatTool('mcp__rea__binary_session'), chatTool('write')],
+      });
+      const outcome = rewriteJsonBody(raw, 'anchor');
+      if (outcome.changed) return '干净 body 被改了';
+      if (outcome.body !== raw) return '未改动时没返回原引用';
+    },
+  },
+  /* ------------------------------------------- pattern 代理区（11129 真凶） */
+  {
+    name: 'rewriteSurrogatePattern：排除代理区翻成允许 BMP 非代理',
+    run() {
+      const got = rewriteSurrogatePattern('^[^\\uD800-\\uDFFF]*$');
+      if (got !== '^[\\u0000-\\uD7FF\\uE000-\\uFFFF]*$') return `得到 ${JSON.stringify(got)}`;
+    },
+  },
+  {
+    name: 'rewriteSurrogatePattern：同时排除 NUL 时保留 NUL 语义',
+    run() {
+      const got = rewriteSurrogatePattern('^[^\\uD800-\\uDFFF\\x00]*$');
+      if (got !== '^[\\u0001-\\uD7FF\\uE000-\\uFFFF]*$') return `得到 ${JSON.stringify(got)}`;
+    },
+  },
+  {
+    name: 'rewriteSurrogatePattern：不含代理区的 pattern 一律不动',
+    run() {
+      for (const p of ['^[^\\x00]*$', '^[a-z]+$', '^[^\\u4E00]*$', '^[^\\xD800]*$']) {
+        if (rewriteSurrogatePattern(p) !== p) return `${JSON.stringify(p)} 被误改`;
+      }
+    },
+  },
+  {
+    name: 'rewriteSurrogatePattern：翻不出等价式时返回 null（交给调用方删）',
+    run() {
+      if (rewriteSurrogatePattern('^(\\uD800|\\uDFFF)$') !== null) return '非否定类形状应返回 null';
+      if (rewriteSurrogatePattern('[^\\uD800a-z]') !== null) return '混合排除项应返回 null';
+    },
+  },
+  {
+    name: 'allOf 数组里的 pattern 必须被净化（REA 的真实形状，11129 根因）',
+    run() {
+      const body = {
+        tools: [chatTool('inspect_plist', {
+          type: 'object',
+          properties: {
+            path: {
+              type: 'string',
+              minLength: 1,
+              allOf: [{ pattern: '^[^\\x00]*$' }, { pattern: '^[^\\uD800-\\uDFFF]*$' }],
+            },
+          },
+          $schema: 'https://json-schema.org/draft/2020-12/schema',
+          additionalProperties: false,
+        })],
+      };
+      const report = emptyReport();
+      if (!sanitizeTools(body, report)) return 'allOf 里的代理区 pattern 没被净化';
+      const patterns = body.tools[0].function.parameters.properties.path.allOf;
+      if (patterns[0].pattern !== '^[^\\x00]*$') return '无辜的 \\x00 pattern 被改了';
+      if (patterns[1].pattern !== '^[\\u0000-\\uD7FF\\uE000-\\uFFFF]*$') return `改写结果不对：${patterns[1].pattern}`;
+      if (report.patterns.length !== 1) return `report.patterns 期望 1 条，得到 ${report.patterns.length}`;
+    },
+  },
+  {
+    name: '嵌套 properties 里的代理区 pattern 也被净化',
+    run() {
+      const body = {
+        tools: [chatTool('t', {
+          type: 'object',
+          properties: { deep: { type: 'object', properties: { bad: { type: 'string', pattern: '^[^\\uD800-\\uDFFF]*$' } } } },
+        })],
+      };
+      if (!sanitizeTools(body)) return '嵌套 pattern 没被净化';
+      const p = body.tools[0].function.parameters.properties.deep.properties.bad.pattern;
+      if (p.includes('\\uD800-\\uDFFF')) return `仍含代理区：${p}`;
+    },
+  },
+  {
+    name: '改不出等价式的 pattern 被删掉而不是留着炸整批',
+    run() {
+      const body = { tools: [chatTool('t', { type: 'object', properties: { a: { type: 'string', pattern: '^(\\uD800|\\uDFFF)$' } } })] };
+      const report = emptyReport();
+      if (!sanitizeTools(body, report)) return '没净化';
+      const prop = body.tools[0].function.parameters.properties.a;
+      if ('pattern' in prop) return '无法等价改写的 pattern 没被删';
+      if (report.patterns[0].action !== 'dropped') return `action 应为 dropped：${report.patterns[0].action}`;
+    },
+  },
+  {
+    name: 'claude 形状（input_schema）同样净化',
+    run() {
+      const body = { tools: [{ name: 't', description: 'd', input_schema: { type: 'object', properties: { a: { type: 'string', pattern: '^[^\\uD800-\\uDFFF]*$' } } } }] };
+      if (!sanitizeTools(body)) return 'input_schema 没被净化';
+      if (body.tools[0].input_schema.properties.a.pattern.includes('\\uD800-\\uDFFF')) return '仍含代理区';
+    },
+  },
+  {
+    name: 'pattern 净化幂等：第二次跑无改动',
+    run() {
+      const body = { tools: [chatTool('t', { type: 'object', properties: { a: { type: 'string', pattern: '^[^\\uD800-\\uDFFF]*$' }, b: { type: 'string', pattern: '^[^\\uD800-\\uDFFF\\x00]*$' } } })] };
+      sanitizeTools(body);
+      const snapshot = JSON.stringify(body);
+      if (sanitizeTools(body)) return '第二次仍报告改动';
+      if (JSON.stringify(body) !== snapshot) return '第二次改了 body';
+    },
+  },
+  {
+    name: 'description 与属性集合不因净化改变（语义守恒）',
+    run() {
+      const body = {
+        tools: [chatTool('keep_desc', { type: 'object', properties: { alpha: { type: 'string', pattern: '^[^\\uD800-\\uDFFF]*$' }, beta: { type: 'integer' } } })],
+      };
+      const propsBefore = Object.keys(body.tools[0].function.parameters.properties).join(',');
+      sanitizeTools(body);
+      if (body.tools[0].function.description !== 'd') return 'description 被改了';
+      if (Object.keys(body.tools[0].function.parameters.properties).join(',') !== propsBefore) return '属性集合变了';
+    },
+  },
+  {
+    name: 'rewriteJsonBody 端到端：含 REA 真实 pattern 的 body 被净化并上报',
+    run() {
+      const raw = JSON.stringify({
+        model: 'x',
+        stream: true,
+        messages: [{ role: 'user', content: 'ping' }],
+        tools: [chatTool('mcp__rea__inspect_plist', {
+          type: 'object',
+          properties: { path: { type: 'string', allOf: [{ pattern: '^[^\\uD800-\\uDFFF]*$' }] } },
+        })],
+      });
+      const outcome = rewriteJsonBody(raw, 'anchor');
+      if (!outcome.changed) return '含代理区 pattern 的 body 未被改写';
+      if (outcome.report.patterns.length !== 1) return `report.patterns 期望 1，得到 ${outcome.report.patterns.length}`;
+      if (outcome.body.includes('\\uD800-\\uDFFF')) return '改写后仍带代理区';
+      const twice = rewriteJsonBody(outcome.body, 'anchor');
+      if (twice.changed) return '第二次仍报告改动（不幂等）';
     },
   },
 ];

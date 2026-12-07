@@ -42,7 +42,7 @@
   ],
   "license": "MIT",
   "scripts": {
-    "test": "node --test \"test/**/*.test.mjs\"",
+    "test": "node --test \"test/*.test.mjs\" \"test/*.test.js\"",
     "test:guard": "node --test test/guard.test.mjs",
     "install:self": "node install.mjs",
     "selftest": "node bin/relay.mjs selftest",
